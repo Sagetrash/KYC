@@ -17,3 +17,9 @@ sample.jpg
 AGENTS.md
 HISTORY.md
 test.html
+
+# local database
+*.db
+
+# local tooling
+.claude/

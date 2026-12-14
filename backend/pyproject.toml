@@ -1,21 +1,23 @@
 [project]
 name = "backend"
 version = "0.1.0"
-description = "Backend for the elaborate KYC system"
-readme = "../README.md"
+description = "OpenKYC backend: multi-modal biometric KYC verification API"
 authors = [
     { name = "Sagetrash", email = "sagetrash1435@proton.me" }
 ]
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.141.1",
+    "faster-whisper>=1.2.1",
     "google-genai>=2.23.0",
     "librosa>=1.0.0",
     "numpy>=2.5.3",
     "onnxruntime>=1.30.0",
     "opencv-python>=5.0.0.93",
     "pillow>=12.3.0",
+    "psycopg[binary]>=3.2",
     "pydantic>=2.13.5",
+    "python-dotenv>=1.2.3",
     "python-multipart>=0.0.32",
     "soundfile>=0.14.0",
     "sqlalchemy>=2.0.54",
@@ -28,3 +30,8 @@ backend = "backend:main"
 [build-system]
 requires = ["uv_build>=0.12.9,<0.13.0"]
 build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

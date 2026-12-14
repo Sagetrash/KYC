@@ -1,69 +1,22 @@
 import React, { useState, useRef, useEffect } from 'react';
 import type { VoiceVerifyResponse } from '../types';
-import { Mic, Square, AlertCircle, CheckCircle, XCircle, RefreshCw, Play } from 'lucide-react';
+import { apiUrl } from '../lib/api';
+import { blobTo16kWav } from '../lib/audio';
+import { ArrowRight, Play, RotateCcw } from 'lucide-react';
+import { Alert, Button, Card, CardBody, SectionTitle } from '../components/ui';
+import { RecordingSlot } from '../components/voice/RecordingSlot';
+import { SimilarityMeter } from '../components/voice/SimilarityMeter';
 
 interface VoiceStepProps {
-  onComplete: () => void;
-}
-
-/** Encode mono AudioBuffer as 16-bit PCM WAV blob. */
-function audioBufferToWav(buffer: AudioBuffer): Blob {
-  const numCh = 1;
-  const sampleRate = buffer.sampleRate;
-  const data = buffer.getChannelData(0);
-  const dataLen = data.length * 2;
-  const ab = new ArrayBuffer(44 + dataLen);
-  const view = new DataView(ab);
-  const writeStr = (off: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-  };
-  writeStr(0, 'RIFF');
-  view.setUint32(4, 36 + dataLen, true);
-  writeStr(8, 'WAVE');
-  writeStr(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, numCh, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * numCh * 2, true);
-  view.setUint16(32, numCh * 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, 'data');
-  view.setUint32(40, dataLen, true);
-  for (let i = 0; i < data.length; i++) {
-    const s = Math.max(-1, Math.min(1, data[i]));
-    view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-  }
-  return new Blob([ab], { type: 'audio/wav' });
-}
-
-/** Decode any recorded blob (webm/opus) and re-encode as 16kHz mono WAV. */
-async function blobTo16kWav(blob: Blob): Promise<Blob> {
-  const ctx = new AudioContext();
-  try {
-    const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
-    const targetRate = 16000;
-    const offline = new OfflineAudioContext(
-      1,
-      Math.max(1, Math.ceil(decoded.duration * targetRate)),
-      targetRate,
-    );
-    const src = offline.createBufferSource();
-    src.buffer = decoded;
-    src.connect(offline.destination);
-    src.start();
-    const rendered = await offline.startRendering();
-    return audioBufferToWav(rendered);
-  } finally {
-    await ctx.close().catch(() => {});
-  }
+  sessionId: string | null;
+  onComplete: (score: number) => void;
 }
 
 type Phase = 'enroll' | 'verify';
 
 const ENROLL_PHRASE = 'My voice is my password, and I am verifying my identity today';
 
-export const VoiceStep: React.FC<VoiceStepProps> = ({ onComplete }) => {
+export const VoiceStep: React.FC<VoiceStepProps> = ({ sessionId, onComplete }) => {
   const [enrollUrl, setEnrollUrl] = useState<string | null>(null);
   const [verifyUrl, setVerifyUrl] = useState<string | null>(null);
   const [recording, setRecording] = useState<Phase | null>(null);
@@ -79,7 +32,8 @@ export const VoiceStep: React.FC<VoiceStepProps> = ({ onComplete }) => {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const rafRef = useRef<number>(0);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const enrollCanvasRef = useRef<HTMLCanvasElement>(null);
+  const verifyCanvasRef = useRef<HTMLCanvasElement>(null);
   const phaseRef = useRef<Phase>('enroll');
   // wav cache avoids re-decode on re-verify
   const enrollWav = useRef<Blob | null>(null);
@@ -102,7 +56,7 @@ export const VoiceStep: React.FC<VoiceStepProps> = ({ onComplete }) => {
   }, []);
 
   const drawWave = () => {
-    const canvas = canvasRef.current;
+    const canvas = (phaseRef.current === 'enroll' ? enrollCanvasRef : verifyCanvasRef).current;
     const analyser = analyserRef.current;
     if (!canvas || !analyser) return;
     const ctx2d = canvas.getContext('2d');
@@ -112,10 +66,11 @@ export const VoiceStep: React.FC<VoiceStepProps> = ({ onComplete }) => {
       rafRef.current = requestAnimationFrame(draw);
       analyser.getByteTimeDomainData(data);
       const { width, height } = canvas;
-      ctx2d.fillStyle = '#0f172a';
+      const css = getComputedStyle(document.documentElement);
+      ctx2d.fillStyle = css.getPropertyValue('--color-surface-2').trim() || '#131c2f';
       ctx2d.fillRect(0, 0, width, height);
       ctx2d.lineWidth = 2;
-      ctx2d.strokeStyle = '#818cf8';
+      ctx2d.strokeStyle = css.getPropertyValue('--color-accent').trim() || '#6366f1';
       ctx2d.beginPath();
       const step = width / data.length;
       for (let i = 0; i < data.length; i++) {
@@ -211,7 +166,8 @@ export const VoiceStep: React.FC<VoiceStepProps> = ({ onComplete }) => {
       const fd = new FormData();
       fd.append('enroll_file', enrollWav.current, 'enroll.wav');
       fd.append('verify_file', verifyWav.current, 'verify.wav');
-      const res = await fetch('/api/v1/voice/verify', { method: 'POST', body: fd });
+      if (sessionId) fd.append('session_id', sessionId);
+      const res = await fetch(apiUrl('/api/v1/voice/verify'), { method: 'POST', body: fd });
       if (!res.ok) {
         const errData = await res.json().catch(() => null);
         throw new Error(errData?.detail || 'Verification failed.');
@@ -228,127 +184,87 @@ export const VoiceStep: React.FC<VoiceStepProps> = ({ onComplete }) => {
 
   const score = result ? Math.max(0, Math.min(1, result.similarity)) * 100 : 0;
 
-  const renderClip = (
-    label: string,
-    phase: Phase,
-    url: string | null,
-  ) => (
-    <div className="w-full p-4 bg-slate-900/60 border border-slate-700 rounded-2xl">
-      <p className="text-sm font-semibold text-slate-300 mb-2">{label}</p>
-      {recording === phase ? (
-        <button
-          onClick={stopRecording}
-          className="w-full py-2.5 bg-red-600 hover:bg-red-500 text-white rounded-xl font-semibold transition-colors flex items-center justify-center gap-2"
-        >
-          <Square className="w-4 h-4" /> Stop recording
-        </button>
-      ) : url ? (
-        <div className="flex items-center gap-2">
-          <audio controls src={url} className="flex-1 h-9" />
-          <button
-            onClick={() => startRecording(phase)}
-            className="px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-lg text-sm font-semibold flex items-center gap-1"
-          >
-            <RefreshCw className="w-4 h-4" /> Re-record
-          </button>
-        </div>
-      ) : (
-        <button
-          onClick={() => startRecording(phase)}
-          className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-semibold transition-colors flex items-center justify-center gap-2"
-        >
-          <Mic className="w-4 h-4" /> Record {phase === 'enroll' ? 'enrollment' : 'verification'} clip
-        </button>
-      )}
-    </div>
-  );
-
   return (
-    <div className="flex flex-col items-center w-full max-w-2xl mx-auto py-8 px-6 bg-slate-800/50 border border-indigo-500/30 rounded-3xl">
-      <h2 className="text-2xl font-bold text-white mb-2">Voice Biometrics</h2>
-      <p className="text-slate-400 mb-4 text-center">
-        Record the same phrase twice — compared via ECAPA speaker embeddings.
-      </p>
+    <div className="w-full space-y-6">
+      <SectionTitle
+        eyebrow="Step 3 of 5"
+        title="Voice biometrics"
+        description="Record the same phrase twice. The two samples are compared using speaker embeddings."
+      />
 
-      <div className="w-full p-4 mb-4 bg-indigo-500/10 border border-indigo-500/40 rounded-2xl">
-        <p className="text-xs font-semibold text-indigo-300 uppercase tracking-wide mb-1">
+      <figure className="rounded-xl border border-line border-l-2 border-l-accent bg-surface px-6 py-5">
+        <figcaption className="mb-2 text-xs font-medium uppercase tracking-[0.14em] text-ink-muted">
           Please read aloud
-        </p>
-        <p className="text-lg font-medium text-white text-center">“{ENROLL_PHRASE}”</p>
+        </figcaption>
+        <blockquote className="text-xl font-medium leading-snug text-ink md:text-2xl">
+          &ldquo;{ENROLL_PHRASE}&rdquo;
+        </blockquote>
+      </figure>
+
+      <div className="grid gap-4 md:grid-cols-2">
+        <RecordingSlot
+          title="1 · Enrollment sample"
+          hint="Read the phrase naturally."
+          isRecording={recording === 'enroll'}
+          url={enrollUrl}
+          disabled={(recording !== null && recording !== 'enroll') || isVerifying}
+          canvasRef={enrollCanvasRef}
+          onRecord={() => startRecording('enroll')}
+          onStop={stopRecording}
+        />
+        <RecordingSlot
+          title="2 · Verification sample"
+          hint="Read the same phrase again."
+          isRecording={recording === 'verify'}
+          url={verifyUrl}
+          disabled={(recording !== null && recording !== 'verify') || isVerifying}
+          canvasRef={verifyCanvasRef}
+          onRecord={() => startRecording('verify')}
+          onStop={stopRecording}
+        />
       </div>
 
-      {recording && (
-        <div className="w-full mb-4">
-          <canvas ref={canvasRef} width={480} height={80} className="w-full h-20 rounded-xl border border-red-500/40" />
-          <p className="text-red-300 text-sm text-center mt-1 animate-pulse">
-            ● Recording {recording}… speak now
-          </p>
-        </div>
+      {error && <Alert tone="danger">{error}</Alert>}
+
+      {result && (
+        <Card>
+          <CardBody>
+            <SimilarityMeter similarity={result.similarity} match={Boolean(result.match)} />
+          </CardBody>
+        </Card>
       )}
 
-      <div className="w-full flex flex-col gap-3 mb-4">
-        {renderClip('1. Enrollment clip', 'enroll', enrollUrl)}
-        {renderClip('2. Verification clip (same phrase)', 'verify', verifyUrl)}
-      </div>
-
-      {error && (
-        <div className="flex items-center gap-2 text-red-400 bg-red-400/10 p-3 rounded-lg mb-4 w-full">
-          <AlertCircle className="w-5 h-5 flex-shrink-0" />
-          <p className="text-sm">{error}</p>
-        </div>
-      )}
-
-      {!result ? (
-        <div className="w-full flex flex-col gap-3">
-          <button
-            onClick={handleVerify}
-            disabled={!enrollUrl || !verifyUrl || isVerifying || recording !== null}
-            className="w-full py-3.5 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-800 disabled:text-slate-500 text-white rounded-xl font-semibold transition-colors flex items-center justify-center gap-2"
-          >
-            <Play className="w-5 h-5" /> {isVerifying ? 'Verifying…' : 'Verify Voice'}
-          </button>
-          {(enrollUrl || verifyUrl) && (
-            <button
+      <div className="flex items-center justify-between gap-3 border-t border-line pt-5">
+        {!result ? (
+          <>
+            <Button
+              variant="secondary"
               onClick={resetAll}
-              disabled={isVerifying}
-              className="w-full py-3 bg-slate-700 hover:bg-slate-600 text-white rounded-xl font-semibold transition-colors"
+              disabled={isVerifying || (!enrollUrl && !verifyUrl)}
+              icon={<RotateCcw className="size-4" />}
             >
               Start over
-            </button>
-          )}
-          {isVerifying && (
-            <div className="flex justify-center">
-              <div className="w-10 h-10 border-4 border-indigo-500/30 border-t-indigo-500 rounded-full animate-spin" />
-            </div>
-          )}
-        </div>
-      ) : (
-        <div className="w-full flex flex-col items-center gap-4">
-          <div
-            className={`flex items-center gap-2 px-6 py-3 rounded-full font-bold text-lg ${
-              result.match ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300'
-            }`}
-          >
-            {result.match ? <CheckCircle className="w-6 h-6" /> : <XCircle className="w-6 h-6" />}
-            {result.match ? 'MATCH' : 'NO MATCH'} · {score.toFixed(1)}%
-          </div>
-          <div className="flex gap-3 w-full">
-            <button
-              onClick={resetAll}
-              className="flex-1 py-3 bg-slate-700 hover:bg-slate-600 text-white rounded-xl font-semibold transition-colors"
+            </Button>
+            <Button
+              onClick={handleVerify}
+              disabled={!enrollUrl || !verifyUrl || recording !== null}
+              loading={isVerifying}
+              icon={<Play className="size-4" />}
             >
-              Re-record
-            </button>
-            <button
-              onClick={onComplete}
-              disabled={!result.match}
-              className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white rounded-xl font-bold transition-colors"
-            >
-              Continue →
-            </button>
-          </div>
-        </div>
-      )}
+              {isVerifying ? 'Verifying…' : 'Verify voice'}
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button variant="secondary" onClick={resetAll} icon={<RotateCcw className="size-4" />}>
+              Record again
+            </Button>
+            <Button onClick={() => onComplete(score)} disabled={!result.match} iconRight={<ArrowRight className="size-4" />}>
+              Continue to AI call
+            </Button>
+          </>
+        )}
+      </div>
     </div>
   );
 };
